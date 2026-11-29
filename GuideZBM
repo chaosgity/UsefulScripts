@@ -5058,3 +5058,482 @@ Your ZFSBootMenu multi-OS architecture, automation hooks, and lifecycle workflow
 Setting up off-disk ZFS replication (zfs send | zfs receive) to back up zroot/DATA/vault or your Boot Environments to an external USB drive or remote server
 
 Ein Fehler ist aufgetreten. Bitte versuche es noch einmal.
+
+
+
+The best practice for backing up your encrypted zroot datasets is raw ZFS replication (zfs send -Rw) paired with zfs receive -uF. Because your pool uses native aes-256-gcm encryption, the -w (--raw) flag transmits compressed, encrypted blocks directly without decrypting them—meaning your external USB drive or remote server stores a zero-knowledge encrypted backup without ever needing your passphrase or zroot.key.
+
+1. Prepare Your Backup Target
+
+
+Option A: External USB Drive (Local Air-Gapped Backup)
+
+Create a dedicated backup pool (zbackup) on your external drive. You do not need to set encryption on zbackup itself because zfs send -w preserves the native encryption of every dataset sent from zroot.
+bash
+# 1. Identify your USB drive under /dev/disk/by-id/ and create the backup pool
+sudo zpool create -f \
+  -o ashift=12 \
+  -o cachefile=none \
+  -O mountpoint=none \
+  -O canmount=off \
+  zbackup /dev/disk/by-id/<your-usb-drive-id>
+
+# 2. Create container datasets matching your zroot hierarchy
+sudo zfs create -o mountpoint=none -o canmount=off zbackup/ROOT
+sudo zfs create -o mountpoint=none -o canmount=off zbackup/DATA
+Verwende Code mit Vorsicht.
+
+Option B: Remote Linux Server Over SSH
+
+On a remote ZFS server, create container datasets (tank/backups/ROOT and tank/backups/DATA) on its existing pool (tank).
+• Use SSH key authentication. Set up passwordless root SSH keys (ssh-copy-id root@backup-server) so your backup script runs non-interactively.
+• Always receive with -u (unmounted). Because your Boot Environments carry mountpoint=/, passing -u to zfs receive prevents the backup target from ever trying to mount your desktop's root filesystem over its own / directory.
+
+2. Automated Incremental Backup Script (/usr/local/sbin/zbm-backup.sh)
+
+Save this script on your machine. It automatically detects whether a dataset needs a full initial raw send or an incremental raw send (-I) based on the newest common snapshot shared between zroot and your backup target.
+bash
+sudo tee /usr/local/sbin/zbm-backup.sh > /dev/null <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $EUID -ne 0 ]]; then
+    echo "Error: Run as root (sudo zbm-backup.sh ...)." >&2
+    exit 1
+fi
+
+if [[ $# -lt 1 ]]; then
+    echo "Usage:"
+    echo "  Local USB:  $0 local <target_pool>       (e.g., $0 local zbackup)"
+    echo "  Remote SSH: $0 ssh <user@host> <pool>  (e.g., $0 ssh root@nas tank/backups)"
+    exit 1
+fi
+
+MODE="$1"
+if [[ "$MODE" == "local" ]]; then
+    TARGET_ROOT="$2"
+    REMOTE_CMD=()
+elif [[ "$MODE" == "ssh" ]]; then
+    SSH_HOST="$2"
+    TARGET_ROOT="$3"
+    REMOTE_CMD=(ssh "$SSH_HOST")
+else
+    echo "Error: Mode must be 'local' or 'ssh'." >&2
+    exit 1
+fi
+
+# Datasets to back up: shared vault + your configured Boot Environments
+DATASETS=(
+    "zroot/DATA/vault"
+    "zroot/ROOT/cachy-hypr"
+    "zroot/ROOT/cachy-niri"
+    "zroot/ROOT/ubu-niri"
+)
+
+replicate_dataset() {
+    local src_ds="$1"
+    local rel_path="${src_ds#zroot/}"
+    local dst_ds="${TARGET_ROOT}/${rel_path}"
+
+    if ! zfs list -H -o name "$src_ds" &>/dev/null; then
+        echo "==> Skipping $src_ds (not found on local pool)"
+        return 0
+    fi
+
+    # Find the newest snapshot on the source dataset
+    local latest_snap
+    latest_snap=$(zfs list -H -t snapshot -o name -s creation -d 1 "$src_ds" | tail -n 1 || true)
+    if [[ -z "$latest_snap" ]]; then
+        echo "==> Skipping $src_ds (no snapshots exist yet)"
+        return 0
+    fi
+    local latest_tag="${latest_snap#*@}"
+
+    # Check if destination dataset exists and find the newest common snapshot
+    local common_tag=""
+    if "${REMOTE_CMD[@]}" zfs list -H -o name "$dst_ds" &>/dev/null; then
+        mapfile -t src_tags < <(zfs list -H -t snapshot -o name -s creation -d 1 "$src_ds" | sed 's/.*@//')
+        mapfile -t dst_tags < <("${REMOTE_CMD[@]}" zfs list -H -t snapshot -o name -s creation -d 1 "$dst_ds" | sed 's/.*@//')
+
+        for (( i=${#src_tags[@]}-1; i>=0; i-- )); do
+            for dtag in "${dst_tags[@]}"; do
+                if [[ "${src_tags[$i]}" == "$dtag" ]]; then
+                    common_tag="$dtag"
+                    break 2
+                fi
+            done
+        done
+    fi
+
+    if [[ -z "$common_tag" ]]; then
+        echo "==> [FULL RAW SEND] ${src_ds}@${latest_tag} -> ${dst_ds}"
+        zfs send -Rw "${src_ds}@${latest_tag}" | "${REMOTE_CMD[@]}" zfs receive -uF "$dst_ds"
+    elif [[ "$common_tag" == "$latest_tag" ]]; then
+        echo "==> [UP TO DATE]   ${src_ds} (already at @${latest_tag})"
+    else
+        echo "==> [INCREMENTAL]   ${src_ds}@${common_tag} .. @${latest_tag} -> ${dst_ds}"
+        zfs send -Rw -I "@${common_tag}" "${src_ds}@${latest_tag}" | "${REMOTE_CMD[@]}" zfs receive -uF "$dst_ds"
+    fi
+}
+
+for ds in "${DATASETS[@]}"; do
+    replicate_dataset "$ds"
+done
+
+echo "==> Replication complete."
+EOF
+
+sudo chmod +x /usr/local/sbin/zbm-backup.sh
+Verwende Code mit Vorsicht.
+
+3. Running Backups & Restoring Data
+
+
+Daily / Weekly Backup Workflow
+
+• External USB Drive: Plug in the USB drive, import zbackup, run the sync, and cleanly export the drive before unplugging it:bash
+sudo zpool import -N zbackup
+sudo /usr/local/sbin/zbm-backup.sh local zbackup
+sudo zpool export zbackup
+Verwende Code mit Vorsicht.
+• Remote SSH Server: Run directly (or trigger via a systemd timer):bash
+sudo /usr/local/sbin/zbm-backup.sh ssh root@your-server tank/backups
+Verwende Code mit Vorsicht.
+
+How to Restore From a Raw Backup
+
+Because the backup target holds an exact encrypted replica of your datasets, you can unlock or restore them anytime on any Linux machine with ZFS:
+• Mount the backed-up vault read-only to recover individual files:bash
+sudo zpool import -N zbackup
+sudo zfs load-key -L prompt zbackup/DATA/vault
+sudo mkdir -p /tmp/vault-restore
+sudo mount -t zfs -o ro,zfsutil zbackup/DATA/vault /tmp/vault-restore
+Verwende Code mit Vorsicht.
+• Restore an entire Boot Environment back to zroot: Send the snapshot in reverse (zbackup → zroot) and reboot into ZFSBootMenu:bash
+sudo zfs send -Rw zbackup/ROOT/cachy-hypr@configured | sudo zfs receive -u zroot/ROOT/cachy-hypr-restored
+Verwende Code mit Vorsicht.
+If you'd like to automate or optimize your storage further, I can help you:
+• Set up a udev rule + systemd service so plugging in your USB drive automatically runs zbm-backup.sh and exports zbackup when finished
+• Tune ZFS dataset properties (recordsize, compression, atime) for specific subdirectories inside zroot/DATA/vault like Steam libraries or VM disk images
+Tune ZFS dataset properties (recordsize, compression, atime) for specific subdirectories inside zroot/DATA/vault like Steam libraries or VM disk images
+How do this
+12:38
+Because ZFS applies properties like recordsize, compression, and atime at the dataset level rather than to plain folders, the best practice is to convert specific subdirectories inside zroot/DATA/vault into child ZFS datasets.
+Because zroot/DATA/vault already uses native encryption (aes-256-gcm) and canmount=on, any child datasets you create beneath it automatically inherit encryption, unlock at boot with your single passphrase, and share across both CachyOS and Ubuntu.
+
+1. Recommended Dataset Tuning by Workload
+
+
+Child Dataset	Custom mountpoint	recordsize	compression	atime	Why These Settings Work
+zroot/DATA/vault/steam	/mnt/data/.local/share/Steam	1M	zstd	off	Maximizes throughput for multi-gigabyte game archives and prevents metadata writes on read.
+zroot/DATA/vault/vms	/mnt/data/vms	64K	lz4	off	Matches typical qcow2/VM block I/O to prevent read-modify-write amplification.
+zroot/DATA/vault/Videos	/mnt/data/Videos	1M	lz4	off	Large sequential blocks for video files; lz4 aborts instantly on already-compressed media.
+zroot/DATA/vault/Projects	/mnt/data/Projects	128K (default)	zstd	off	Best balance for Git repositories, source code, and mixed small/medium files.
+
+(Note: ZFS dataset names cannot start with a period, so name the Steam dataset zroot/DATA/vault/steam and set its mountpoint explicitly to /mnt/data/.local/share/Steam so your existing link-vault.sh symlinks continue working unchanged.)
+
+2. Create & Migrate the Tuned Child Datasets
+
+If /mnt/data/.local/share/Steam already contains downloaded games, move its contents aside first so ZFS does not mount an empty dataset over your existing files.
+bash
+# 1. Move existing Steam folder aside temporarily (if it exists and is not a dataset yet)
+if [[ -d /mnt/data/.local/share/Steam ]] && ! mountpoint -q /mnt/data/.local/share/Steam; then
+    mv /mnt/data/.local/share/Steam /mnt/data/.local/share/Steam.bak
+fi
+
+# 2. Create the tuned Steam dataset with an explicit mountpoint
+sudo mkdir -p /mnt/data/.local/share/Steam
+sudo zfs create \
+  -o mountpoint=/mnt/data/.local/share/Steam \
+  -o recordsize=1M \
+  -o compression=zstd \
+  -o atime=off \
+  zroot/DATA/vault/steam
+
+sudo chown -R 1000:1000 /mnt/data/.local/share/Steam
+
+# 3. Restore existing Steam files into the new dataset and remove the temp folder
+if [[ -d /mnt/data/.local/share/Steam.bak ]]; then
+    cp -a /mnt/data/.local/share/Steam.bak/. /mnt/data/.local/share/Steam/
+    rm -rf /mnt/data/.local/share/Steam.bak
+fi
+
+# 4. Create the tuned VM disk images dataset (inherits /mnt/data/vms automatically)
+sudo zfs create \
+  -o recordsize=64K \
+  -o compression=lz4 \
+  -o atime=off \
+  zroot/DATA/vault/vms
+
+sudo chown 1000:1000 /mnt/data/vms
+Verwende Code mit Vorsicht.
+
+3. Two Important Updates for Your Multi-BE Constellation
+
+Because your pool uses cachefile=none and recursive snapshots, complete these two quick steps so your other Boot Environments and backup scripts recognize the new child datasets:
+• Register the new datasets in your other Boot Environments' zfs-list.cache. On the OS where you ran zfs create, zed updates /etc/zfs/zfs-list.cache/zroot automatically. When you next boot into your other OSes (cachy-niri, ubu-niri, etc.), run this once so systemd mounts the new child datasets automatically on subsequent boots:bash
+sudo zfs set canmount=on zroot/DATA/vault/steam zroot/DATA/vault/vms
+sudo zfs mount -a
+Verwende Code mit Vorsicht.
+• Update zfs-vault-snap.sh to snapshot recursively (-r). Change zfs snapshot "$SNAP_NAME" to zfs snapshot -r "$SNAP_NAME" and zfs destroy "$snap" to zfs destroy -r "$snap" in /usr/local/sbin/zfs-vault-snap.sh so your daily vault timer captures steam and vms alongside the parent vault dataset.
+If you'd like to tune or verify anything else in your storage layer, I can help you:
+• Update your zbm-backup.sh replication script to ensure recursive raw sends (zfs send -Rw) include all new child datasets under zroot/DATA/vault
+• Configure ZFS ARC memory limits (zfs_arc_max) on CachyOS and Ubuntu so ZFS caching leaves plenty of RAM for games and VMs
+Update your zbm-backup.sh replication script to ensure recursive raw sends (zfs send -Rw) include all new child datasets under zroot/DATA/vault
+How do this
+12:41
+Your zbm-backup.sh script already uses zfs send -Rw, which automatically includes child datasets like zroot/DATA/vault/steam and zroot/DATA/vault/vms—provided the target snapshot exists recursively on every child dataset. When you add new child datasets after your initial backup, zbm-backup.sh needs a recursive snapshot check so an older non-recursive snapshot does not break incremental replication.
+
+1. What Changes in zbm-backup.sh
+
+• Verify recursive snapshots across all children. Before running zfs send -Rw, the updated script checks every child dataset under zroot/DATA/vault (and under each Boot Environment) to confirm @${latest_tag} exists on the entire subtree.
+• Handle newly created child datasets automatically. If you created steam or vms after your previous backup (@common_tag), zfs send -Rw -I @${common_tag} automatically includes the full stream for the new child datasets alongside the incremental stream for zroot/DATA/vault—as long as both @${common_tag} (on the parent) and @${latest_tag} (on parent and all children) exist.
+• Keep zfs receive -uF on the destination. Because zroot/DATA/vault/steam has an explicit mountpoint=/mnt/data/.local/share/Steam, -u prevents the backup pool from mounting over your live Steam folder during replication.
+
+2. Updated Replication Script (/usr/local/sbin/zbm-backup.sh)
+
+Replace your existing /usr/local/sbin/zbm-backup.sh with this updated version:
+bash
+sudo tee /usr/local/sbin/zbm-backup.sh > /dev/null <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $EUID -ne 0 ]]; then
+    echo "Error: Run as root (sudo zbm-backup.sh ...)." >&2
+    exit 1
+fi
+
+if [[ $# -lt 1 ]]; then
+    echo "Usage:"
+    echo "  Local USB:  $0 local <target_pool>       (e.g., $0 local zbackup)"
+    echo "  Remote SSH: $0 ssh <user@host> <pool>  (e.g., $0 ssh root@nas tank/backups)"
+    exit 1
+fi
+
+MODE="$1"
+if [[ "$MODE" == "local" ]]; then
+    TARGET_ROOT="$2"
+    REMOTE_CMD=()
+elif [[ "$MODE" == "ssh" ]]; then
+    SSH_HOST="$2"
+    TARGET_ROOT="$3"
+    REMOTE_CMD=(ssh "$SSH_HOST")
+else
+    echo "Error: Mode must be 'local' or 'ssh'." >&2
+    exit 1
+fi
+
+# Datasets to back up recursively (includes all nested child datasets)
+DATASETS=(
+    "zroot/DATA/vault"
+    "zroot/ROOT/cachy-hypr"
+    "zroot/ROOT/cachy-niri"
+    "zroot/ROOT/ubu-niri"
+)
+
+# Verify that a given snapshot tag exists on the parent and every child dataset
+has_recursive_snapshot() {
+    local parent_ds="$1"
+    local snap_tag="$2"
+    while IFS= read -r child_ds; do
+        if ! zfs list -H -t snapshot -o name "${child_ds}@${snap_tag}" &>/dev/null; then
+            return 1
+        fi
+    done < <(zfs list -H -o name -r "$parent_ds")
+    return 0
+}
+
+replicate_dataset() {
+    local src_ds="$1"
+    local rel_path="${src_ds#zroot/}"
+    local dst_ds="${TARGET_ROOT}/${rel_path}"
+
+    if ! zfs list -H -o name "$src_ds" &>/dev/null; then
+        echo "==> Skipping $src_ds (not found on local pool)"
+        return 0
+    fi
+
+    # Find the newest snapshot on the parent dataset that exists across all children
+    local latest_tag=""
+    while IFS= read -r snap; do
+        local tag="${snap#*@}"
+        if has_recursive_snapshot "$src_ds" "$tag"; then
+            latest_tag="$tag"
+        fi
+    done < <(zfs list -H -t snapshot -o name -s creation -d 1 "$src_ds")
+
+    if [[ -z "$latest_tag" ]]; then
+        echo "==> Skipping $src_ds (no complete recursive snapshot found; run 'zfs snapshot -r ${src_ds}@sync' first)"
+        return 0
+    fi
+
+    # Check if destination dataset exists and find the newest common snapshot
+    local common_tag=""
+    if "${REMOTE_CMD[@]}" zfs list -H -o name "$dst_ds" &>/dev/null; then
+        mapfile -t src_tags < <(zfs list -H -t snapshot -o name -s creation -d 1 "$src_ds" | sed 's/.*@//')
+        mapfile -t dst_tags < <("${REMOTE_CMD[@]}" zfs list -H -t snapshot -o name -s creation -d 1 "$dst_ds" | sed 's/.*@//')
+
+        for (( i=${#src_tags[@]}-1; i>=0; i-- )); do
+            for dtag in "${dst_tags[@]}"; do
+                if [[ "${src_tags[$i]}" == "$dtag" ]]; then
+                    common_tag="$dtag"
+                    break 2
+                fi
+            done
+        done
+    fi
+
+    if [[ -z "$common_tag" ]]; then
+        echo "==> [FULL RAW SEND] ${src_ds}@${latest_tag} (recursive) -> ${dst_ds}"
+        zfs send -Rw "${src_ds}@${latest_tag}" | "${REMOTE_CMD[@]}" zfs receive -uF "$dst_ds"
+    elif [[ "$common_tag" == "$latest_tag" ]]; then
+        echo "==> [UP TO DATE]   ${src_ds} (already at @${latest_tag})"
+    else
+        echo "==> [INCREMENTAL]   ${src_ds}@${common_tag} .. @${latest_tag} (recursive) -> ${dst_ds}"
+        zfs send -Rw -I "@${common_tag}" "${src_ds}@${latest_tag}" | "${REMOTE_CMD[@]}" zfs receive -uF "$dst_ds"
+    fi
+}
+
+for ds in "${DATASETS[@]}"; do
+    replicate_dataset "$ds"
+done
+
+echo "==> Replication complete."
+EOF
+
+sudo chmod +x /usr/local/sbin/zbm-backup.sh
+Verwende Code mit Vorsicht.
+
+3. Trigger Your First Sync With the New Child Datasets
+
+After creating zroot/DATA/vault/steam and zroot/DATA/vault/vms, run your vault snapshot service once so a recursive snapshot exists across the parent and both new child datasets, then run zbm-backup.sh:
+bash
+# 1. Create a fresh recursive snapshot covering vault, steam, and vms
+sudo systemctl start zfs-vault-snap.service
+
+# 2. Replicate incrementally to your USB drive or remote SSH server
+sudo zpool import -N zbackup
+sudo /usr/local/sbin/zbm-backup.sh local zbackup
+sudo zpool export zbackup
+Verwende Code mit Vorsicht.
+(Note: Always import zbackup with -N so ZFS does not attempt to mount zbackup/DATA/vault/steam over /mnt/data/.local/share/Steam.)
+If you'd like to fine-tune the final storage detail, I can also show you:
+• How to cap ZFS ARC memory (zfs_arc_max) on CachyOS and Ubuntu so ZFS caching leaves plenty of RAM for Steam games and VMs.
+How to cap ZFS ARC memory (zfs_arc_max) on CachyOS and Ubuntu so ZFS caching leaves plenty of RAM for Steam games and VMs.
+How do this
+12:41
+To cap ZFS Adaptive Replacement Cache (ARC) memory on both CachyOS and Ubuntu 26.04, set the zfs_arc_max kernel module parameter in /etc/modprobe.d/zfs.conf (in bytes) and rebuild your initramfs. Rebuilding the initramfs ensures the memory limit is enforced during early boot before zroot is imported.
+
+1. Recommended zfs_arc_max Values for Gaming & VMs
+
+By default, ZFS on Linux can claim up to 50% of your system RAM. For a desktop running Steam games or virtual machines, capping ARC to 12.5%–25% of total RAM keeps metadata fast while preventing memory pressure:
+
+System RAM	Recommended ARC Cap	Exact Value in Bytes (zfs_arc_max)
+16 GB	2 GB – 4 GB	2147483648 (2 GB) or 4294967296 (4 GB)
+32 GB	4 GB – 8 GB	4294967296 (4 GB) or 8589934592 (8 GB)
+64 GB	8 GB – 16 GB	8589934592 (8 GB) or 17179869184 (16 GB)
+
+
+2. Apply on CachyOS (cachy-hypr & cachy-niri)
+
+Because your CachyOS /etc/mkinitcpio.conf includes the modconf hook, mkinitcpio automatically packs /etc/modprobe.d/zfs.conf into /boot/initramfs-linux-cachyos.img.
+• Set the limit and rebuild initramfs (example uses 8 GB / 8589934592 bytes; adjust to match your RAM):bash
+echo "options zfs zfs_arc_max=8589934592" | sudo tee /etc/modprobe.d/zfs.conf
+sudo mkinitcpio -P
+Verwende Code mit Vorsicht.
+• Verify 0600 permissions remain intact. Your /etc/initcpio/post/99-secure-initramfs hook runs automatically during mkinitcpio -P, keeping your initramfs locked to root.
+
+3. Apply on Ubuntu 26.04 (ubu-niri & ubu0)
+
+Dracut automatically embeds /etc/modprobe.d/*.conf when regenerating kernel images.
+• Set the limit and rebuild Dracut initramfs:bash
+echo "options zfs zfs_arc_max=8589934592" | sudo tee /etc/modprobe.d/zfs.conf
+sudo dracut --force --regenerate-all
+Verwende Code mit Vorsicht.
+
+4. Apply Immediately Without Rebooting & Verify
+
+You can shrink the active ARC cache on a running system right away before your next reboot.
+• Update the live kernel parameter:bash
+echo 8589934592 | sudo tee /sys/module/zfs/parameters/zfs_arc_max
+Verwende Code mit Vorsicht.
+• Verify the active cap and current ARC size:bash
+awk '/^c_max|^size/ {printf "%-10s %.2f GB\n", $1, $3/1024/1024/1024}' /proc/spl/kstat/zfs/arcstats
+Verwende Code mit Vorsicht.
+c_max displays your new maximum ceiling in gigabytes, and size will gradually shrink below that limit as ZFS evicts older cached blocks.
+If you'd like to automate this during future installs, I can show you:
+• Where to insert /etc/modprobe.d/zfs.conf directly inside your Ubuntu and CachyOS installation scripts before dracut and mkinitcpio run.
+Where to insert /etc/modprobe.d/zfs.conf directly inside your Ubuntu and CachyOS installation scripts before dracut and mkinitcpio run.
+How do this
+12:42
+To enforce your ZFS ARC memory limit from the very first boot, define a ZFS_ARC_MAX variable in the configuration header of both scripts and write /etc/modprobe.d/zfs.conf inside chroot right before dracut (Ubuntu) and mkinitcpio (CachyOS) build the initial ramdisk.
+
+1. Add the Variable to Both Script Headers
+
+Place this variable at the top of both your Ubuntu and CachyOS scripts alongside HOSTNAME and TIMEZONE (set to 8 GB below; use 4294967296 for 4 GB or 17179869184 for 16 GB):
+bash
+ZFS_ARC_MAX="8589934592"   # 8 GB in bytes (8 * 1024^3)
+Verwende Code mit Vorsicht.
+
+2. Insertion Point in the Ubuntu 26.04 Script
+
+Inside your arch-chroot /mnt block, place /etc/modprobe.d/zfs.conf immediately above your # ─── Dracut config for ZFS ─── section so Dracut packs it into /boot/initrd.img-*:
+bash
+# ─── Cap ZFS ARC memory limit ──────────────────────────────────
+mkdir -p /etc/modprobe.d
+echo "options zfs zfs_arc_max=${ZFS_ARC_MAX}" > /etc/modprobe.d/zfs.conf
+
+# ─── Dracut config for ZFS ─────────────────────────────────────
+mkdir -p /etc/dracut.conf.d
+
+cat > /etc/dracut.conf.d/100-zfs.conf <<'EOF'
+nofsck="yes"
+add_dracutmodules+=" zfs "
+force_drivers+=" zfs "
+omit_dracutmodules+=" btrfs "
+EOF
+
+cat > /etc/dracut.conf.d/101-zfs-key.conf <<'EOF'
+install_items+=" /etc/zfs/zroot.key /etc/hostid "
+EOF
+
+# Regenerate initramfs for all installed kernels (embeds /etc/modprobe.d/zfs.conf)
+dracut --force --regenerate-all
+Verwende Code mit Vorsicht.
+
+3. Insertion Point in the CachyOS Script
+
+Inside your arch-chroot "${TARGET_MNT}" block, place /etc/modprobe.d/zfs.conf immediately above sed -i 's|^FILES=(.*)|...' /etc/mkinitcpio.conf so the modconf hook embeds it into /boot/initramfs-linux-cachyos.img:
+bash
+# Cap ZFS ARC memory limit (picked up by mkinitcpio's modconf hook)
+mkdir -p /etc/modprobe.d
+echo "options zfs zfs_arc_max=${ZFS_ARC_MAX}" > /etc/modprobe.d/zfs.conf
+
+# Configure mkinitcpio.conf:
+# 1) Bundle zroot.key and hostid so initramfs unlocks zroot automatically without zpool.cache
+# 2) Add 'zfs' hook before 'filesystems' and remove 'fsck'
+sed -i 's|^FILES=(.*)|FILES=(/etc/zfs/zroot.key /etc/hostid)|' /etc/mkinitcpio.conf
+sed -i 's/ fsck//g' /etc/mkinitcpio.conf
+sed -i 's/\bfilesystems\b/zfs filesystems/' /etc/mkinitcpio.conf
+
+# Create mkinitcpio post-hook to restrict initramfs permissions to 0600 (root only)
+mkdir -p /etc/initcpio/post
+cat <<'POSTHOOK' > /etc/initcpio/post/99-secure-initramfs
+#!/usr/bin/env bash
+if [[ -n "${2:-}" && -f "$2" ]]; then
+    chmod 0600 "$2"
+fi
+POSTHOOK
+chmod +x /etc/initcpio/post/99-secure-initramfs
+
+# Build initramfs
+mkinitcpio -P
+Verwende Code mit Vorsicht.
+
+Why Placement Before Initramfs Generation Matters
+
+• Early boot enforcement. Without embedding /etc/modprobe.d/zfs.conf inside the initramfs, the zfs kernel module loads in early userspace before / is mounted and defaults to 50% of system RAM until a manual reload.
+• Automatic inheritance across clones. Because /etc/modprobe.d/zfs.conf lives inside zroot/ROOT/cachy0 and zroot/ROOT/ubu0, every Boot Environment you clone (cachy-hypr, cachy-niri, ubu-niri) inherits the exact same memory ceiling automatically.
+Your Ubuntu and CachyOS installation scripts, ZFSBootMenu setup, and maintenance utilities are completely aligned. Let me know if you want to:
+• Do a final end-to-end review of your complete Ubuntu script before running a clean install
+• Troubleshoot any output or logs during your first boot into ZFSBootMenu
