@@ -1,0 +1,10 @@
+# 1) Bundle hostid (and zroot.key if using native encryption)
+if [[ -f /etc/zfs/zroot.key ]]; then
+  sed -i 's|^FILES=(.*)|FILES=(/etc/zfs/zroot.key /etc/hostid)|' /etc/mkinitcpio.conf
+else
+  sed -i 's|^FILES=(.*)|FILES=(/etc/hostid)|' /etc/mkinitcpio.conf
+fi
+
+# 2) Add 'zfs' hook before 'filesystems' and remove 'fsck'
+sed -i 's/ fsck//g' /etc/mkinitcpio.conf
+sed -i 's/\bfilesystems\b/zfs filesystems/' /etc/mkinitcpio.conf
